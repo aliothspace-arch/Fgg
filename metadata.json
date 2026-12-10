@@ -1,0 +1,6 @@
+{
+  "name": "Intérprete 3D",
+  "description": "Traductor de voz en tiempo real bidireccional Español-Inglés con avatar 3D frontal, voz femenina única y ondas sonoras laterales reactivas.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
