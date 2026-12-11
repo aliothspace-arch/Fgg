@@ -10,6 +10,11 @@ import {
   smoothDamp,
   updatePeakHold,
 } from './audioWaveMath';
+import {
+  createBlinkState,
+  stepBlinkState,
+  triggerBlink,
+} from './blinkAnimation';
 
 test('detectSpokenLanguage identifies Spanish utterances accurately', () => {
   assert.equal(detectSpokenLanguage('Hola, ¿cómo estás hoy?'), 'es');
@@ -110,4 +115,30 @@ test('smoothDamp converges monotonically toward target', () => {
     val = next;
   }
 });
+
+test('blink state machine snaps closed faster than it opens and returns to 0', () => {
+  const blink = createBlinkState(0.1, 12345);
+  assert.equal(stepBlinkState(blink, 0.05), 0);
+
+  triggerBlink(blink);
+  assert.equal(blink.phase, 'closing');
+
+  let peak = 0;
+  let closingSteps = 0;
+  let openingSteps = 0;
+  for (let i = 0; i < 40; i++) {
+    const c = stepBlinkState(blink, 0.016);
+    peak = Math.max(peak, c);
+    const phase: string = blink.phase;
+    if (phase === 'closing') closingSteps++;
+    if (phase === 'opening') openingSteps++;
+    if (phase === 'open' && peak === 1) break;
+  }
+
+  assert.equal(peak, 1);
+  assert.ok(openingSteps > closingSteps, `Opening (${openingSteps}) should be slower than closing (${closingSteps})`);
+  assert.equal(blink.phase, 'open');
+  assert.equal(blink.closure, 0);
+});
+
 

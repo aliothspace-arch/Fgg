@@ -11,6 +11,11 @@ import {
 import {
   smoothDamp,
 } from '../utils/audioWaveMath';
+import {
+  createBlinkState,
+  stepBlinkState,
+  triggerBlink,
+} from '../utils/blinkAnimation';
 import type { SpokenLanguage } from '../utils/languageDetect';
 
 export interface StageVisualState {
@@ -425,6 +430,8 @@ export function mountTranslatorStage(
   let avatarReveal = 0.88;
   const TARGET_AVATAR_HEIGHT = 1.44;
 
+  const blinkUniform = { value: 0 };
+
   const gltfLoader = new GLTFLoader();
   gltfLoader.load(
     '/models/avatar.glb',
@@ -471,12 +478,81 @@ export function mountTranslatorStage(
             stdMat.envMapIntensity = 0.14;
             stdMat.roughness = Math.max(stdMat.roughness ?? 0.88, 0.85);
             stdMat.color.multiplyScalar(0.84);
+
+            stdMat.customProgramCacheKey = () => 'kui-anatomical-blink-v1';
+            stdMat.onBeforeCompile = (shader) => {
+              shader.uniforms.uBlink = blinkUniform;
+
+              shader.vertexShader =
+                'varying vec3 vKuiModelPos;\nvarying vec3 vKuiModelNormal;\n' +
+                shader.vertexShader.replace(
+                  '#include <begin_vertex>',
+                  `#include <begin_vertex>
+                   vKuiModelPos = position;
+                   vKuiModelNormal = normal;`,
+                );
+
+              shader.fragmentShader =
+                'uniform float uBlink;\nvarying vec3 vKuiModelPos;\nvarying vec3 vKuiModelNormal;\n' +
+                shader.fragmentShader.replace(
+                  '#include <map_fragment>',
+                  `#include <map_fragment>
+                   if (uBlink > 0.002 && vKuiModelPos.z > 0.175 && vKuiModelNormal.z > 0.35) {
+                     vec2 dL = vec2((vKuiModelPos.x + 0.145) / 0.072, (vKuiModelPos.y - 0.657) / 0.062);
+                     vec2 dR = vec2((vKuiModelPos.x - 0.098) / 0.070, (vKuiModelPos.y - 0.657) / 0.062);
+                     float dist2L = dot(dL, dL);
+                     float dist2R = dot(dR, dR);
+                     vec2 dEye = dist2L < dist2R ? dL : dR;
+                     float dist2 = min(dist2L, dist2R);
+
+                     if (dist2 < 1.22) {
+                       float ex = clamp(dEye.x, -1.0, 1.0);
+                       float ey = dEye.y;
+
+                       float meetY = -0.24 + 0.22 * ex * ex;
+                       float upperStart = 1.12 - 0.16 * ex * ex;
+                       float lowerStart = -1.12 + 0.14 * ex * ex;
+
+                       float upperY = mix(upperStart, meetY, uBlink);
+                       float lowerY = mix(lowerStart, meetY, uBlink);
+
+                       float socketMask = 1.0 - smoothstep(0.92, 1.18, dist2);
+                       float upperCover = smoothstep(upperY - 0.055, upperY + 0.025, ey);
+                       float lowerCover = 1.0 - smoothstep(lowerY - 0.025, lowerY + 0.055, ey);
+                       float lidCover = clamp(max(upperCover, lowerCover) * socketMask, 0.0, 1.0);
+
+                       // Soft cast shadow from closing upper eyelid onto eyeball surface
+                       float eyeballShadow = smoothstep(upperY - 0.24, upperY - 0.02, ey) * (1.0 - upperCover);
+                       diffuseColor.rgb *= 1.0 - eyeballShadow * socketMask * (0.28 * uBlink);
+
+                       // Linear sRGB peach skin matched to Kui's face texture * diffuse multiplier
+                       vec3 lidSkinBase = vec3(0.818, 0.620, 0.406) * diffuse;
+                       float domeShade = 0.94 + 0.09 * smoothstep(-0.4, 0.6, ey) - 0.07 * ex * ex;
+                       vec3 lidSkin = lidSkinBase * domeShade;
+
+                       float creaseDist = abs(ey - upperY);
+                       float lashDist = abs(ey - meetY);
+                       float activeLashDist = mix(creaseDist, lashDist, smoothstep(0.78, 1.0, uBlink));
+                       float lashLine = (1.0 - smoothstep(0.014, 0.072, activeLashDist)) * socketMask * smoothstep(0.08, 0.42, uBlink);
+
+                       vec3 lashColor = vec3(0.095, 0.048, 0.028) * diffuse;
+                       vec3 finalLidColor = mix(lidSkin, lashColor, lashLine * 0.9);
+
+                       float foldShadow = (1.0 - smoothstep(0.04, 0.18, abs(ey - upperY - 0.06))) * socketMask * uBlink;
+                       finalLidColor *= 1.0 - foldShadow * 0.08;
+
+                       diffuseColor.rgb = mix(diffuseColor.rgb, finalLidColor, lidCover);
+                     }
+                   }`,
+                );
+            };
           }
         }
       });
 
       avatarRig.add(model);
       avatarLoaded = true;
+      container.dataset.avatarLoaded = '1';
     },
     undefined,
     (err) => {
@@ -650,6 +726,13 @@ export function mountTranslatorStage(
   let dampedVoiceEnergy = 0;
   let orbitAngle = 0;
 
+  const blinkParam = new URLSearchParams(window.location.search).get('blink');
+  const blinkOverride =
+    blinkParam === 'closed' ? 1.0 : blinkParam === 'half' ? 0.56 : null;
+  const blinkState = createBlinkState(1.2, 20261211);
+  let prevTranslatorSpeaking = false;
+  let prevActiveLang: SpokenLanguage | null = null;
+
   let lastTimeMs = performance.now();
   let elapsedSec = 0;
   let frameId = 0;
@@ -722,6 +805,18 @@ export function mountTranslatorStage(
     if (avatarLoaded) {
       avatarReveal = smoothDamp(avatarReveal, 1, 9, dt);
     }
+
+    if (
+      state.isTranslatorSpeaking !== prevTranslatorSpeaking ||
+      (state.activeLang && state.activeLang !== prevActiveLang)
+    ) {
+      triggerBlink(blinkState, state.isTranslatorSpeaking);
+      prevTranslatorSpeaking = state.isTranslatorSpeaking;
+      prevActiveLang = state.activeLang;
+    }
+
+    const blinkValue = blinkOverride ?? stepBlinkState(blinkState, dt);
+    blinkUniform.value = blinkValue;
 
     const bobPhase = elapsed * (state.isTranslatorSpeaking ? 5.2 : 2.3);
     const bobLift = (0.5 + 0.5 * Math.sin(bobPhase)) * (state.isTranslatorSpeaking ? 0.042 : 0.024);
